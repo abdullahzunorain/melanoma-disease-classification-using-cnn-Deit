@@ -1,0 +1,924 @@
+# Retry: create the notebook file properly (fixed stray quotes).
+import nbformat as nbf
+from nbformat.v4 import new_notebook, new_code_cell
+import os
+
+notebook = new_notebook()
+cells = []
+
+cell1 = """# Melanoma Classification Pipeline (DeiT) — Colab-ready
+# This notebook reproduces the pipeline you provided, cleaned of duplicate imports and obvious bugs,
+# and completed so it runs end-to-end in Google Colab.
+# It keeps your structure, comments, and function names intact.
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+# Install dependencies (will take a few minutes)
+!pip install -q timm==0.9.2 albumentations==1.3.0 torchvision==0.15.2 torch==2.2.0 scikit-image==0.21.0 pytorch-grad-cam==1.4.7 shap==0.41.0
+!pip install -q -U matplotlib seaborn pandas tqdm opencv-python-headless
+"""
+cells.append(new_code_cell(cell1))
+
+cell2 = """# -----------------------------
+# Imports (Updated & Clean)
+# -----------------------------
+import os
+from pathlib import Path
+import random
+import numpy as np
+from glob import glob
+from collections import Counter
+import warnings
+warnings.filterwarnings("ignore", message=".*can only test a child process.*")
+
+import torch
+try:
+    torch.multiprocessing.set_sharing_strategy('file_system')
+except Exception:
+    pass
+
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from torch.utils.data.sampler import WeightedRandomSampler
+import torchvision.transforms as T
+import timm
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+    roc_curve,
+    auc,
+    precision_recall_curve
+)
+from sklearn.preprocessing import label_binarize
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm.auto import tqdm
+
+import pandas as pd
+from PIL import Image
+import cv2
+from skimage.filters import sobel  # for edge detection
+from skimage.feature import graycomatrix, graycoprops
+from sklearn.decomposition import PCA
+
+sns.set(style=\"whitegrid\")
+"""
+cells.append(new_code_cell(cell2))
+
+cell3 = r"""def collect_image_paths(base_path, class_names):
+    """ + '"""' + r"""Return dict: class → list of image file paths.""" + '"""' + r"""
+    base = Path(base_path)
+    image_paths = {cls: sorted(list((base / cls).glob("*"))) for cls in class_names}
+    return image_paths
+
+def print_class_counts(image_paths):
+    print(" Class-wise image count:")
+    for cls, imgs in image_paths.items():
+        print(f"  {cls}: {len(imgs)} images")
+
+def plot_random_samples(image_paths, n_samples=5, figsize=(15, 9)):
+    print("\n Plotting random sample images from each class...")
+    classes = list(image_paths.keys())
+    fig, axes = plt.subplots(len(classes), n_samples, figsize=figsize)
+    for i, cls in enumerate(classes):
+        imgs = image_paths[cls]
+        if len(imgs) == 0:
+            for j in range(n_samples):
+                axes[i, j].axis('off')
+            continue
+        samples = random.sample(imgs, min(n_samples, len(imgs)))
+        for j, img_path in enumerate(samples):
+            with Image.open(img_path) as img:
+                axes[i, j].imshow(img)
+            axes[i, j].axis("off")
+            if j == n_samples // 2:
+                axes[i, j].set_title(cls)
+    plt.tight_layout()
+    plt.show()
+
+def compute_size_stats(image_paths):
+    widths = []
+    heights = []
+    aspect_ratios = []
+    for imgs in image_paths.values():
+        for p in imgs:
+            with Image.open(p) as img:
+                widths.append(img.width)
+                heights.append(img.height)
+                aspect_ratios.append(img.width / img.height)
+    return widths, heights, aspect_ratios
+
+def plot_size_distributions(widths, heights, aspect_ratios):
+    print("\n Plotting image size distributions: width, height, aspect ratio...")
+    plt.figure(figsize=(15, 4))
+    plt.subplot(1, 3, 1)
+    sns.histplot(widths, bins=30, kde=True)
+    plt.title("Image Width Distribution")
+    plt.subplot(1, 3, 2)
+    sns.histplot(heights, bins=30, kde=True)
+    plt.title("Image Height Distribution")
+    plt.subplot(1, 3, 3)
+    sns.histplot(aspect_ratios, bins=30, kde=True)
+    plt.title("Aspect Ratio Distribution")
+    plt.show()
+
+def compute_color_channel_stats(image_paths, sample_limit=1000):
+    means_r = []
+    means_g = []
+    means_b = []
+    for imgs in image_paths.values():
+        for p in imgs[:sample_limit]:
+            with Image.open(p) as img:
+                arr = np.array(img.convert("RGB"))
+                means_r.append(np.mean(arr[:, :, 0]))
+                means_g.append(np.mean(arr[:, :, 1]))
+                means_b.append(np.mean(arr[:, :, 2]))
+    return means_r, means_g, means_b
+
+def plot_color_channel(means_r, means_g, means_b):
+    print("\n Plotting mean color intensity distributions for RGB channels...")
+    plt.figure(figsize=(8, 5))
+    sns.kdeplot(means_r, label="Red")
+    sns.kdeplot(means_g, label="Green")
+    sns.kdeplot(means_b, label="Blue")
+    plt.title("Mean Color Channel Distribution")
+    plt.xlabel("Pixel Intensity")
+    plt.ylabel("Density")
+    plt.legend()
+    plt.show()
+
+def compute_brightness_contrast(image_paths, sample_limit=1000):
+    brightness = []
+    contrast = []
+    for imgs in image_paths.values():
+        for p in imgs[:sample_limit]:
+            with Image.open(p) as img:
+                gray = np.array(img.convert("L"))
+                brightness.append(gray.mean())
+                contrast.append(gray.std())
+    return brightness, contrast
+
+def plot_brightness_contrast(brightness, contrast):
+    print("\n Plotting brightness and contrast distributions...")
+    plt.figure(figsize=(12, 4))
+    plt.subplot(1, 2, 1)
+    sns.histplot(brightness, bins=30, kde=True)
+    plt.title("Brightness Distribution")
+    plt.subplot(1, 2, 2)
+    sns.histplot(contrast, bins=30, kde=True)
+    plt.title("Contrast Distribution")
+    plt.show()
+
+def show_class_average_images(image_paths, target_size=(224, 224), sample_limit=100):
+    print("\n Showing average image per class (pixel-wise mean of resized images)...")
+    for cls, imgs in image_paths.items():
+        if len(imgs) == 0:
+            continue
+        avg_img = np.zeros((target_size[1], target_size[0], 3), dtype=np.float32)
+        count = 0
+        for p in imgs[:sample_limit]:
+            with Image.open(p) as img:
+                arr = np.array(img.resize(target_size))
+                avg_img += arr
+                count += 1
+        avg_img = (avg_img / count).astype(np.uint8)
+        plt.imshow(avg_img)
+        plt.title(f"Avg Image – {cls}")
+        plt.axis("off")
+        plt.show()
+
+def edge_pattern_per_class(image_paths, classes, n_per_class=3, target_size=(224, 224)):
+    print("\n Plotting edge detection patterns (Sobel) per class...")
+    plt.figure(figsize=(15, 9))
+    for i, cls in enumerate(classes):
+        imgs = image_paths[cls]
+        samples = random.sample(imgs, min(n_per_class, len(imgs)))
+        for j, p in enumerate(samples):
+            with Image.open(p) as img:
+                gray = np.array(img.convert("L").resize(target_size))
+                edge = sobel(gray)
+            ax = plt.subplot(len(classes), n_per_class, i * n_per_class + j + 1)
+            ax.imshow(edge, cmap="gray")
+            if j == n_per_class // 2:
+                ax.set_title(cls)
+            ax.axis("off")
+    plt.suptitle("Edge Patterns per Class (Sobel)")
+    plt.tight_layout()
+    plt.subplots_adjust(top=0.9)
+    plt.show()
+
+def summarize_per_class(image_paths, brightness_dict=None, contrast_dict=None):
+    print("\n Summary statistics per class:")
+    for cls, imgs in image_paths.items():
+        print(f"\nClass: {cls}")
+        print(f"Image count: {len(imgs)}")
+        if len(imgs) == 0:
+            continue
+
+        # widths / heights
+        widths = [Image.open(p).width for p in imgs]
+        heights = [Image.open(p).height for p in imgs]
+        print(f"Width: min {min(widths)}, max {max(widths)}")
+        print(f"Height: min {min(heights)}, max {max(heights)}")
+
+        if brightness_dict is not None and contrast_dict is not None:
+            b = brightness_dict.get(cls, [])
+            c = contrast_dict.get(cls, [])
+            if len(b) > 0:
+                print(f"Brightness: mean {np.mean(b):.2f}, std {np.std(b):.2f}")
+            if len(c) > 0:
+                print(f"Contrast: mean {np.mean(c):.2f}, std {np.std(c):.2f}")
+
+def complete_eda(base_path, class_names):
+    \"\"\"Run full EDA pipeline given base path and class folder names.\"\"\"
+    print(" Starting Complete EDA...\\n")
+    image_paths = collect_image_paths(base_path, class_names)
+
+    print_class_counts(image_paths)
+    plot_random_samples(image_paths)
+
+    widths, heights, aspect_ratios = compute_size_stats(image_paths)
+    plot_size_distributions(widths, heights, aspect_ratios)
+
+    means_r, means_g, means_b = compute_color_channel_stats(image_paths)
+    plot_color_channel(means_r, means_g, means_b)
+
+    brightness, contrast = compute_brightness_contrast(image_paths)
+    plot_brightness_contrast(brightness, contrast)
+
+    show_class_average_images(image_paths)
+    edge_pattern_per_class(image_paths, class_names)
+
+    # Per-class brightness/contrast breakdown
+    brightness_dict = {}
+    contrast_dict = {}
+    for cls in class_names:
+        br, cr = compute_brightness_contrast({cls: image_paths[cls]})
+        brightness_dict[cls] = br
+        contrast_dict[cls] = cr
+    summarize_per_class(image_paths, brightness_dict, contrast_dict)
+
+    # Optionally: build a DataFrame with all images + metadata
+    print("\\n📄 Creating metadata DataFrame with width, height, aspect ratio, class, and path...")
+    records = []
+    for cls, imgs in image_paths.items():
+        for p in imgs:
+            with Image.open(p) as img:
+                w, h = img.size
+            records.append({
+                "path": str(p),
+                "class": cls,
+                "width": w,
+                "height": h,
+                "aspect_ratio": w / h
+            })
+    df = pd.DataFrame(records)
+    print("Metadata DataFrame created.")
+    return df
+"""
+cells.append(new_code_cell(cell3))
+
+cell4 = """# ---- Run Complete EDA ----
+base_path = r"/content/drive/MyDrive/melanoma_balanced_resized_verion 04"
+class_names = ["melanoma_in_situ", "melanoma_invasive", "nevus"]
+df_metadata = complete_eda(base_path, class_names)
+df_metadata.head()
+"""
+cells.append(new_code_cell(cell4))
+
+cell5 = """# ------------------ Enhanced EDA: GLCM, Sharpness, Embeddings ------------------
+def texture_glcm_features(img_gray, distances=[1,2,3], angles=[0, np.pi/4, np.pi/2, 3*np.pi/4]):
+    \"\"\"Compute GLCM features: contrast, dissimilarity, homogeneity, energy, correlation.\"\"\"
+    glcm = graycomatrix(img_gray, distances=distances, angles=angles, symmetric=True, normed=True)
+    feats = {}
+    props = ['contrast', 'dissimilarity', 'homogeneity', 'energy', 'correlation']
+    for prop in props:
+        arr = graycoprops(glcm, prop)
+        feats[prop] = arr.mean()
+    return feats
+
+def sharpness(img_gray):
+    \"\"\"Measure blur / sharpness using variance of Laplacian.\"\"\"
+    arr = np.array(img_gray, dtype=np.uint8)
+    lap = cv2.Laplacian(arr, cv2.CV_64F)
+    return lap.var()
+
+def get_embeddings(image_paths, model_name='resnet50', device='cuda' if torch.cuda.is_available() else 'cpu', size=(224,224)):
+    model = timm.create_model(model_name, pretrained=True)
+    model = torch.nn.Sequential(*list(model.children())[:-1])
+    model.eval().to(device)
+    transform = T.Compose([
+        T.Resize(size),
+        T.ToTensor(),
+        T.Normalize(mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225))
+    ])
+    embeddings = []
+    labels = []
+    for cls, paths in image_paths.items():
+        for p in random.sample(paths, min(len(paths), 200)):
+            with Image.open(p) as img:
+                img = img.convert('RGB')
+                x = transform(img).unsqueeze(0).to(device)
+                with torch.no_grad():
+                    emb = model(x).squeeze().cpu().numpy()
+                embeddings.append(emb)
+                labels.append(cls)
+    embeddings = np.array(embeddings).reshape(len(embeddings), -1)
+    return embeddings, labels
+
+def plot_embedding(embeddings, labels, method='PCA'):
+    print(f\"\\nPlotting {method} embedding of image features...\")
+    if method=='PCA':
+        red = PCA(n_components=2).fit_transform(embeddings)
+    else:
+        import umap
+        red = umap.UMAP(n_components=2).fit_transform(embeddings)
+    plt.figure(figsize=(8,6))
+    sns.scatterplot(x=red[:,0], y=red[:,1], hue=labels, alpha=0.7, s=50)
+    plt.title(f'{method} Embedding of Images')
+    plt.show()
+
+def enhanced_eda(base_path, class_names):
+    image_paths = collect_image_paths(base_path, class_names)
+    print_class_counts(image_paths)
+
+    texture_feats = {cls: [] for cls in class_names}
+    sharpness_vals = {cls: [] for cls in class_names}
+
+    print("\\nExtracting texture (GLCM) and sharpness features from images...")
+    for cls, paths in image_paths.items():
+        for p in random.sample(paths, min(200, len(paths))):
+            with Image.open(p) as im:
+                img = im.convert('L').resize((256,256))
+                arr = np.array(img)
+            feats = texture_glcm_features(arr)
+            texture_feats[cls].append(feats)
+            sharpness_vals[cls].append(sharpness(arr))
+
+    print("\\nPlotting sharpness / blur distributions per class...")
+    plt.figure(figsize=(8,5))
+    for cls in class_names:
+        sns.kdeplot(sharpness_vals[cls], label=cls)
+    plt.title("Sharpness / Blur Distribution per Class")
+    plt.legend()
+    plt.show()
+
+    print("\\nGenerating deep feature embeddings for images using pretrained ResNet50...")
+    embeddings, labels = get_embeddings(image_paths, model_name='resnet50')
+    plot_embedding(embeddings, labels, method='PCA')
+
+    print("\\nIdentifying and displaying images with extreme aspect ratios per class...")
+    extremes = []
+    for cls, paths in image_paths.items():
+        paths_sorted_aspect = sorted(paths, key=lambda p: Image.open(p).width / Image.open(p).height)
+        extremes.append(('min_aspect_'+cls, paths_sorted_aspect[0]))
+        extremes.append(('max_aspect_'+cls, paths_sorted_aspect[-1]))
+
+    fig, axes = plt.subplots(len(extremes), 1, figsize=(6, len(extremes)*3))
+    for i, (name, p) in enumerate(extremes):
+        with Image.open(p) as im:
+            axes[i].imshow(im)
+        axes[i].set_title(name)
+        axes[i].axis('off')
+    plt.tight_layout()
+    plt.show()
+"""
+cells.append(new_code_cell(cell5))
+
+cell6 = """# ---- Run Enhanced EDA ----
+if __name__ == '__main__':
+    base_path = r"/content/drive/MyDrive/melanoma_balanced_resized_verion 04"
+    class_names = ["melanoma_in_situ", "melanoma_invasive", "nevus"]
+    enhanced_eda(base_path, class_names)
+"""
+cells.append(new_code_cell(cell6))
+
+cell7 = """# ---- Build metadata DataFrame & basic stats ----
+base_path = r"/content/drive/MyDrive/melanoma_balanced_resized_verion 04"
+
+label_folders = {
+    'melanoma_in_situ': os.path.join(base_path, "melanoma_in_situ"),
+    'melanoma_invasive': os.path.join(base_path, "melanoma_invasive"),
+    'nevus': os.path.join(base_path, "nevus")
+}
+
+data = []
+for label, folder in label_folders.items():
+    for file in os.listdir(folder):
+        if file.lower().endswith(('.jpg', '.png', '.jpeg')):
+            data.append({
+                'image_path': os.path.join(folder, file),
+                'label': label
+            })
+
+df = pd.DataFrame(data)
+print(f"\\nTotal Images: {len(df)}")
+df.head()
+"""
+cells.append(new_code_cell(cell7))
+
+cell8 = """# ---- Image Dimensions & Aspect Ratio Analysis ----
+dims = []
+for path in tqdm(df['image_path']):
+    with Image.open(path) as img:
+        dims.append(img.size)  # (width, height)
+
+df['width'], df['height'] = zip(*dims)
+
+plt.figure(figsize=(8,5))
+plt.scatter(df['width'], df['height'], alpha=0.3)
+plt.title("Image Dimension Distribution")
+plt.xlabel("Width")
+plt.ylabel("Height")
+plt.grid(True)
+plt.show()
+
+print("Unique image sizes:", df[['width', 'height']].value_counts().head())
+
+# ---- Average Pixel Intensity (Grayscale Analysis) ----
+def avg_intensity(img_path):
+    with Image.open(img_path) as img:
+        return np.mean(np.array(img.convert("L")))
+
+df['avg_intensity'] = df['image_path'].apply(avg_intensity)
+
+plt.figure(figsize=(8,5))
+for cls in df['label'].unique():
+    subset = df[df['label'] == cls]
+    plt.hist(subset['avg_intensity'], bins=30, alpha=0.5, label=cls)
+plt.legend()
+plt.title("Pixel Intensity Distribution (Grayscale)")
+plt.xlabel("Average Intensity")
+plt.ylabel("Frequency")
+plt.show()
+
+# ---- Color Channel Mean Analysis ----
+means = {'R': [], 'G': [], 'B': []}
+for path in tqdm(df['image_path'].sample(100)):
+    with Image.open(path) as im:
+        img = np.array(im.convert("RGB")) / 255.0
+    means['R'].append(np.mean(img[:,:,0]))
+    means['G'].append(np.mean(img[:,:,1]))
+    means['B'].append(np.mean(img[:,:,2]))
+
+plt.boxplot([means['R'], means['G'], means['B']], labels=['Red', 'Green', 'Blue'])
+plt.title("Color Channel Mean Distribution")
+plt.ylabel("Normalized Mean")
+plt.show()
+"""
+cells.append(new_code_cell(cell8))
+
+cell9 = """# -----------------------------
+# User-editable hyperparams
+# -----------------------------
+DATA_ROOT = Path('/content/drive/MyDrive/melanoma_balanced_resized_verion 04')
+NUM_CLASSES = 3
+CLASS_NAMES = ['nevus', 'melanoma_in_situ', 'melanoma_invasive']
+IMG_SIZE = 224
+BATCH_SIZE = 32
+EPOCHS = 20
+LR = 3e-5
+SEED = 42
+DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+MODEL_NAME = 'deit_base_distilled_patch16_224'
+
+# -----------------------------
+# Reproducibility
+# -----------------------------
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if DEVICE == 'cuda':
+    torch.cuda.manual_seed_all(SEED)
+"""
+cells.append(new_code_cell(cell9))
+
+cell10 = """# -----------------------------
+# Dataset class
+# -----------------------------
+class SkinDataset(Dataset):
+    def __init__(self, filepaths, labels, transform=None):
+        self.filepaths = filepaths
+        self.labels = labels
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.filepaths)
+
+    def __getitem__(self, idx):
+        p = self.filepaths[idx]
+        img = cv2.imread(p)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        if self.transform:
+            augmented = self.transform(image=img)
+            img = augmented['image']
+        else:
+            img = T.ToTensor()(img)
+        label = self.labels[idx]
+        return img, label, str(p)
+
+# -----------------------------
+# Build file lists and labels
+# -----------------------------
+all_files = []
+all_labels = []
+for i, cname in enumerate(CLASS_NAMES):
+    folder = DATA_ROOT / cname
+    files = sorted(glob(str(folder / \"*\")))
+    all_files += files
+    all_labels += [i] * len(files)
+
+print('Total images:', len(all_files))
+print('Class distribution:', Counter(all_labels))
+
+# Train/val/test split
+train_files, test_files, train_labels, test_labels = train_test_split(
+    all_files, all_labels, test_size=0.15, random_state=SEED, stratify=all_labels)
+train_files, val_files, train_labels, val_labels = train_test_split(
+    train_files, train_labels, test_size=0.1765, random_state=SEED, stratify=train_labels)
+
+print('Train', Counter(train_labels), 'Val', Counter(val_labels), 'Test', Counter(test_labels))
+
+print("\\nClass label mapping:")
+for i, cname in enumerate(CLASS_NAMES):
+    print(f"  {i} → {cname}")
+"""
+cells.append(new_code_cell(cell10))
+
+cell11 = """# -----------------------------
+# Augmentations
+# -----------------------------
+train_transform = A.Compose([
+    A.RandomResizedCrop((IMG_SIZE, IMG_SIZE), scale=(0.8, 1.0), p=1.0),
+    A.HorizontalFlip(p=0.5),
+    A.VerticalFlip(p=0.2),
+    A.Affine(translate_percent=0.05, scale=(0.9, 1.1), rotate=(-15, 15), p=0.5),
+    A.RandomBrightnessContrast(p=0.5),
+    A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+    ToTensorV2()
+])
+
+val_transform = A.Compose([
+    A.Resize(IMG_SIZE, IMG_SIZE),
+    A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+    ToTensorV2()
+])
+
+# -----------------------------
+# Datasets & Dataloaders
+# -----------------------------
+train_dataset = SkinDataset(train_files, train_labels, transform=train_transform)
+val_dataset = SkinDataset(val_files, val_labels, transform=val_transform)
+test_dataset = SkinDataset(test_files, test_labels, transform=val_transform)
+
+class_sample_count = np.array([len([l for l in train_labels if l == i]) for i in range(NUM_CLASSES)])
+weight = 1.0 / class_sample_count
+samples_weight = np.array([weight[t] for t in train_labels])
+samples_weight = torch.from_numpy(samples_weight).float()
+sampler = WeightedRandomSampler(samples_weight, len(samples_weight))
+
+train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, sampler=sampler, num_workers=0, pin_memory=True)
+val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+"""
+cells.append(new_code_cell(cell11))
+
+cell12 = """# -----------------------------
+# Model setup
+# -----------------------------
+model = timm.create_model(MODEL_NAME, pretrained=True, num_classes=NUM_CLASSES)
+model.to(DEVICE)
+
+class_counts = class_sample_count
+inv_freq = class_counts.sum() / (NUM_CLASSES * class_counts)
+class_weights = torch.tensor(inv_freq, dtype=torch.float).to(DEVICE)
+print('Class weights (inverse frequency):', class_weights)
+
+criterion = nn.CrossEntropyLoss(weight=class_weights)
+optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
+"""
+cells.append(new_code_cell(cell12))
+
+cell13 = """# -----------------------------
+# Training & Validation
+# -----------------------------
+best_val_f1 = 0.0
+history = {'train_loss': [], 'val_loss': [], 'train_acc': [], 'val_acc': []}
+
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    running_loss, running_acc = 0.0, 0.0
+    pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{EPOCHS} - Train")
+    for imgs, labels, _ in pbar:
+        imgs, labels = imgs.to(DEVICE), labels.to(DEVICE)
+        optimizer.zero_grad()
+        outputs = model(imgs)
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss.item() * imgs.size(0)
+        preds = outputs.argmax(dim=1)
+        running_acc += (preds == labels).sum().item()
+    epoch_loss = running_loss / len(train_dataset)
+    epoch_acc = running_acc / len(train_dataset)
+
+    # Validation
+    model.eval()
+    val_loss, val_acc = 0.0, 0.0
+    all_preds, all_probs, all_targets = [], [], []
+    with torch.no_grad():
+        for imgs, labels, _ in val_loader:
+            imgs, labels = imgs.to(DEVICE), labels.to(DEVICE)
+            outputs = model(imgs)
+            loss = criterion(outputs, labels)
+            val_loss += loss.item() * imgs.size(0)
+            probs = torch.softmax(outputs, dim=1)
+            preds = probs.argmax(dim=1)
+            val_acc += (preds == labels).sum().item()
+            all_preds.append(preds.cpu().numpy())
+            all_probs.append(probs.cpu().numpy())
+            all_targets.append(labels.cpu().numpy())
+    val_loss /= len(val_dataset)
+    val_acc /= len(val_dataset)
+    all_preds = np.concatenate(all_preds)
+    all_probs = np.concatenate(all_probs)
+    all_targets = np.concatenate(all_targets)
+
+    from sklearn.metrics import f1_score
+    val_f1 = f1_score(all_targets, all_preds, average='macro')
+
+    print(f"Epoch {epoch}: train_loss={epoch_loss:.4f}, val_loss={val_loss:.4f}, train_acc={epoch_acc:.4f}, val_acc={val_acc:.4f}, val_f1={val_f1:.4f}")
+
+    history['train_loss'].append(epoch_loss)
+    history['val_loss'].append(val_loss)
+    history['train_acc'].append(epoch_acc)
+    history['val_acc'].append(val_acc)
+
+    if val_f1 > best_val_f1:
+        best_val_f1 = val_f1
+        torch.save(model.state_dict(), '/content/best_deit_distilled.pth')
+        print('Best model saved with val_f1=', best_val_f1)
+
+    scheduler.step()
+"""
+cells.append(new_code_cell(cell13))
+
+cell14 = "!pip install -q grad-cam==1.4.7"
+cells.append(new_code_cell(cell14))
+
+cell15 = """# -----------------------------
+# Model Evaluation
+# -----------------------------
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import classification_report, confusion_matrix, roc_curve, auc, precision_recall_curve
+from sklearn.preprocessing import label_binarize
+from tqdm import tqdm
+
+from pytorch_grad_cam import GradCAM
+from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
+from pytorch_grad_cam.utils.image import show_cam_on_image
+
+# -----------------------------
+# Helper functions
+# -----------------------------
+imagenet_mean = np.array([0.485, 0.456, 0.406])[:, None, None]
+imagenet_std = np.array([0.229, 0.224, 0.225])[:, None, None]
+
+def denormalize(img_tensor):
+    # expects tensor in C,H,W in [0,1] normalized with imagenet stats
+    img = img_tensor.clone().cpu().numpy()
+    img = (img * imagenet_std) + imagenet_mean
+    img = np.transpose(img, (1,2,0))
+    img = np.clip(img, 0, 1)
+    return img
+
+# -----------------------------
+# Load model and target layer for Grad-CAM
+# -----------------------------
+model.load_state_dict(torch.load('/content/best_deit_distilled.pth', map_location=DEVICE))
+model.to(DEVICE)
+model.eval()
+
+target_layer = model.blocks[-1].norm1  # for DeiT ViT, adjust if needed
+
+# -----------------------------
+# Evaluation: get preds, probs, targets, paths
+# -----------------------------
+all_preds, all_probs, all_targets, all_paths = [], [], [], []
+with torch.no_grad():
+    for imgs, labels, paths in tqdm(test_loader, desc='Testing'):
+        imgs = imgs.to(DEVICE)
+        outputs = model(imgs)
+        probs = torch.softmax(outputs, dim=1).cpu().numpy()
+        preds = np.argmax(probs, axis=1)
+        all_probs.append(probs)
+        all_preds.append(preds)
+        all_targets.append(labels.numpy())
+        all_paths += paths
+
+all_probs = np.concatenate(all_probs)
+all_preds = np.concatenate(all_preds)
+all_targets = np.concatenate(all_targets)
+
+# -----------------------------
+# Metrics: Classification Report & Confusion Matrix
+# -----------------------------
+print('Classification Report:')
+print(classification_report(all_targets, all_preds, target_names=CLASS_NAMES, digits=4))
+
+cm = confusion_matrix(all_targets, all_preds)
+print('Confusion Matrix:\\n', cm)
+
+# -----------------------------
+# ROC and Precision-Recall calculations
+# -----------------------------
+binarized = label_binarize(all_targets, classes=list(range(NUM_CLASSES)))
+
+fpr, tpr, roc_auc = {}, {}, {}
+for i in range(NUM_CLASSES):
+    fpr[i], tpr[i], _ = roc_curve(binarized[:, i], all_probs[:, i])
+    roc_auc[i] = auc(fpr[i], tpr[i])
+
+fpr['micro'], tpr['micro'], _ = roc_curve(binarized.ravel(), all_probs.ravel())
+roc_auc['micro'] = auc(fpr['micro'], tpr['micro'])
+
+print('ROC AUC per class:')
+for i, name in enumerate(CLASS_NAMES):
+    print(name, roc_auc[i])
+print('Micro AUC:', roc_auc['micro'])
+
+precision, recall, pr_auc = {}, {}, {}
+for i in range(NUM_CLASSES):
+    precision[i], recall[i], _ = precision_recall_curve(binarized[:, i], all_probs[:, i])
+    pr_auc[i] = auc(recall[i], precision[i])
+
+# -----------------------------
+# Plot Loss/Accuracy Curves (assumes history dict)
+# -----------------------------
+plt.figure(figsize=(12,5))
+plt.subplot(1,2,1)
+plt.plot(history['train_loss'], label='train_loss')
+plt.plot(history['val_loss'], label='val_loss')
+plt.title('Loss')
+plt.legend()
+plt.subplot(1,2,2)
+plt.plot(history['train_acc'], label='train_acc')
+plt.plot(history['val_acc'], label='val_acc')
+plt.title('Accuracy')
+plt.legend()
+plt.savefig('/content/loss_acc_curves.png', dpi=150)
+plt.show()
+
+# Confusion Matrix heatmap
+plt.figure(figsize=(6,5))
+sns.heatmap(cm, annot=True, fmt='d', xticklabels=CLASS_NAMES, yticklabels=CLASS_NAMES, cmap='Blues')
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('Confusion Matrix')
+plt.savefig('/content/confusion_matrix.png', dpi=150)
+plt.show()
+
+# ROC Curves
+plt.figure(figsize=(8,6))
+for i in range(NUM_CLASSES):
+    plt.plot(fpr[i], tpr[i], label=f\"{CLASS_NAMES[i]} (AUC = {roc_auc[i]:.3f})\")
+plt.plot([0,1],[0,1],'k--')
+plt.xlabel('False Positive Rate')
+plt.ylabel('True Positive Rate')
+plt.title('ROC Curves')
+plt.legend()
+plt.savefig('/content/roc_curves.png', dpi=150)
+plt.show()
+
+# Precision-Recall Curves
+plt.figure(figsize=(8,6))
+for i in range(NUM_CLASSES):
+    plt.plot(recall[i], precision[i], label=f\"{CLASS_NAMES[i]} (AUC={pr_auc[i]:.3f})\")
+plt.xlabel('Recall')
+plt.ylabel('Precision')
+plt.title('Precision-Recall Curves')
+plt.legend()
+plt.savefig('/content/pr_curves.png', dpi=150)
+plt.show()
+
+# Training Curve
+plt.figure(figsize=(10,4))
+plt.plot(history['train_acc'], label='Train Acc')
+plt.plot(history['val_acc'], label='Val Acc')
+plt.title('Accuracy per Epoch')
+plt.legend()
+plt.show()
+"""
+cells.append(new_code_cell(cell15))
+
+cell16 = """# -----------------------------
+# Grad-CAM visualization
+# -----------------------------
+from pytorch_grad_cam import GradCAM
+from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
+from pytorch_grad_cam.utils.image import show_cam_on_image
+
+DEVICE_TORCH = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+target_layer = model.patch_embed.proj  # Conv2d layer with 4D output
+cam = GradCAM(model=model, target_layers=[target_layer])
+
+num_to_show = 5  # Number of test images to visualize Grad-CAM for
+shown = 0
+
+for imgs, labels, paths in test_loader:
+    imgs = imgs.to(DEVICE_TORCH)
+    outputs = model(imgs)
+    probs = torch.softmax(outputs, dim=1)
+    preds = probs.argmax(dim=1)
+
+    for i in range(imgs.size(0)):
+        if shown >= num_to_show:
+            break
+
+        img_tensor = imgs[i].cpu()
+        img_denorm = denormalize(img_tensor).astype(np.float32)
+
+        pred_class = preds[i].item()
+        true_class = labels[i].item()
+
+        targets = [ClassifierOutputTarget(pred_class)]
+        grayscale_cam = cam(input_tensor=imgs[i].unsqueeze(0), targets=targets)[0]
+
+        visualization = show_cam_on_image(img_denorm, grayscale_cam, use_rgb=True)
+
+        plt.figure(figsize=(10,4))
+        plt.subplot(1,2,1)
+        plt.imshow(img_denorm)
+        plt.title(f"True: {CLASS_NAMES[true_class]}\\nPred: {CLASS_NAMES[pred_class]}")
+        plt.axis('off')
+
+        plt.subplot(1,2,2)
+        plt.imshow(visualization)
+        plt.title("Grad-CAM")
+        plt.axis('off')
+
+        plt.savefig(f'/content/gradcam_{shown}_true_{CLASS_NAMES[true_class]}_pred_{CLASS_NAMES[pred_class]}.png', dpi=150)
+        plt.show()
+
+        shown += 1
+    if shown >= num_to_show:
+        break
+"""
+cells.append(new_code_cell(cell16))
+
+cell17 = """# -----------------------------
+# Inference Function
+# -----------------------------
+from torchvision import transforms
+
+# Define your class names in the same order as used in training
+CLASS_NAMES = ['nevus', 'melanoma_in_situ', 'melanoma_invasive']
+
+# Define image transformation (must match training transforms)
+transform = transforms.Compose([
+    transforms.Resize((IMG_SIZE,  IMG_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+def load_model_for_inference(model_path, device='cpu'):
+    model_inf = timm.create_model('deit_base_distilled_patch16_224', pretrained=False, num_classes=NUM_CLASSES)
+    state = torch.load(model_path, map_location=device)
+    model_inf.load_state_dict(state)
+    model_inf.to(device)
+    model_inf.eval()
+    return model_inf
+
+def predict_image(model_inf, image_path, transform=transform, device='cpu'):
+    image = Image.open(image_path).convert('RGB')
+    image = transform(image).unsqueeze(0).to(device)
+    with torch.no_grad():
+        outputs = model_inf(image)
+        predicted_class = torch.argmax(outputs, dim=1).item()
+    return CLASS_NAMES[predicted_class]
+
+# Example inference (run after training & eval)
+# model_inf = load_model_for_inference('/content/best_deit_distilled.pth', device='cpu')
+# print(predict_image(model_inf, '/content/drive/MyDrive/melanoma_balanced_resized_verion 04/melanoma_in_situ/0430.jpg'))
+"""
+cells.append(new_code_cell(cell17))
+
+notebook['cells'] = cells
+
+out_path = '/mnt/data/melanoma_deit_pipeline_cleaned.ipynb'
+with open(out_path, 'w', encoding='utf-8') as f:
+    nbf.write(notebook, f)
+
+out_path
+

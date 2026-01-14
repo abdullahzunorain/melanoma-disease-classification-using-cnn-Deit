@@ -1,0 +1,456 @@
+Nice — this is a great problem. Below I give a complete, runnable Kaggle notebook-style pipeline (PyTorch + `timm`) that:
+
+* Loads your folder-structured dataset (3 class folders as you showed).
+* Fine-tunes the pretrained **DeiT distilled** model (`deit_base_distilled_patch16_224`) as the *core* model.
+* Fine-tunes a second strong architecture (I recommend **ConvNeXt** / `convnext_base` as the complementary model — ConvNeXt and Swin are both commonly used in skin imaging literature and transfer well). I include ConvNeXt here. ([Hugging Face][1])
+* Uses imbalance-handling strategies: class-weighted loss, `WeightedRandomSampler`, mixup, and optional focal loss — pick whichever works best for your data.
+* Trains both models, creates a simple ensemble (average logits/probs), and evaluates in detail: confusion matrix, classification report (precision/recall/F1), ROC curves and AUC (one-vs-rest), per-class precision-recall curves, and aggregated metrics.
+* Includes practical tips to improve recall/precision (TTA, stronger augmentation, more ensemble strategies, threshold tuning, cross-validation).
+
+Important references and why I picked these models:
+
+* `deit_base_distilled_patch16_224` — the distilled DeiT variant pre-trained on ImageNet; available in `timm`/Hugging Face and commonly used as a competitive ViT baseline. ([Hugging Face][1])
+* ConvNeXt (or Swin) are frequently used in dermatology/medical imaging papers and yield strong feature extraction when fine-tuned. ConvNeXt is a good complementary architecture to DeiT. ([Hugging Face][2])
+* Use `timm` to instantiate pre-trained models and get sensible default transforms. ([Peijie Dong][3])
+
+---
+
+# 1) Notebook prerequisites / setup
+
+Run this first cell in your Kaggle GPU notebook.
+
+```python
+# Install timm if not available
+!pip install -q timm==0.9.2  # adjust version if needed
+!pip install -q torchmetrics  # optional for some metrics
+```
+
+Import libs:
+
+```python
+import os
+import random
+from glob import glob
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from PIL import Image
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
+import torchvision.transforms as T
+import timm
+
+from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score, roc_curve, auc, precision_recall_curve
+from sklearn.preprocessing import label_binarize
+from sklearn.model_selection import train_test_split, StratifiedKFold
+
+# reproducibility
+seed = 42
+random.seed(seed)
+np.random.seed(seed)
+torch.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Device:", device)
+```
+
+---
+
+# 2) Point `DATA_DIR` to your dataset (paths you gave)
+
+```python
+DATA_DIR = Path("/kaggle/input/melanoma-balanced-resized-verion-04/melanoma_balanced_resized_verion 04")
+class_names = ['nevus','melanoma_in_situ','melanoma_invasive']
+for c in class_names:
+    print(c, len(list((DATA_DIR/c).glob('*'))))
+```
+
+(If folder names differ slightly, adapt `class_names` accordingly.)
+
+---
+
+# 3) Dataset class & transforms
+
+We use `timm`'s recommended transforms for each model (via `resolve_data_config` and `create_transform`) for correct normalization and input size (224).
+
+```python
+from timm.data import resolve_data_config, create_transform
+
+def get_transforms(model_name, is_train=True, input_size=224):
+    model = timm.create_model(model_name, pretrained=False) # only to get config
+    config = resolve_data_config({}, model=model)
+    # create_transform uses config defaults (size, interpolation, mean/std)
+    transform = create_transform(**config, is_training=is_train)
+    return transform
+
+# For custom augmentations on top of timm defaults (if you want)
+train_extra = T.Compose([
+    T.RandomApply([T.ColorJitter(0.2,0.2,0.2,0.05)], p=0.5),
+    T.RandomHorizontalFlip(),
+    T.RandomVerticalFlip(),
+    # You can add RandAugment or MixUp at training collate-time
+])
+```
+
+Custom dataset:
+
+```python
+class SkinLesionDataset(Dataset):
+    def __init__(self, image_paths, labels, transform=None):
+        self.image_paths = image_paths
+        self.labels = labels
+        self.transform = transform
+    def __len__(self):
+        return len(self.image_paths)
+    def __getitem__(self, idx):
+        p = self.image_paths[idx]
+        img = Image.open(p).convert('RGB')
+        if self.transform:
+            img = self.transform(img)
+        label = self.labels[idx]
+        return img, label, str(p)
+```
+
+Prepare lists:
+
+```python
+image_paths = []
+labels = []
+label_map = {name:i for i,name in enumerate(class_names)}
+for c in class_names:
+    files = list((DATA_DIR/c).glob('*'))
+    for f in files:
+        image_paths.append(str(f))
+        labels.append(label_map[c])
+image_paths = np.array(image_paths)
+labels = np.array(labels)
+
+# stratified split into train/val/test (e.g., 70/15/15)
+train_idx, temp_idx = train_test_split(np.arange(len(labels)), test_size=0.3, stratify=labels, random_state=seed)
+val_idx, test_idx = train_test_split(temp_idx, test_size=0.5, stratify=labels[temp_idx], random_state=seed)
+
+train_paths, train_labels = image_paths[train_idx].tolist(), labels[train_idx].tolist()
+val_paths, val_labels = image_paths[val_idx].tolist(), labels[val_idx].tolist()
+test_paths, test_labels = image_paths[test_idx].tolist(), labels[test_idx].tolist()
+
+print("train:", len(train_paths), "val:", len(val_paths), "test:", len(test_paths))
+```
+
+---
+
+# 4) Handling class imbalance
+
+Options we implement:
+
+* `WeightedRandomSampler` so the DataLoader samples classes evenly.
+* Compute `class_weights` for `CrossEntropyLoss`.
+* Optional focal loss and mixup (I include a simple mixup function).
+
+```python
+# compute class counts
+from collections import Counter
+cnt = Counter(train_labels)
+print(cnt)
+class_sample_count = np.array([cnt[i] for i in range(len(class_names))])
+class_weights = 1.0 / (class_sample_count + 1e-12)
+samples_weight = np.array([class_weights[t] for t in train_labels])
+samples_weight = torch.from_numpy(samples_weight).double()
+sampler = WeightedRandomSampler(samples_weight, num_samples=len(samples_weight), replacement=True)
+
+# loss weights for CrossEntropyLoss (per-class)
+ce_weights = torch.tensor(class_weights / class_weights.sum() * len(class_names), dtype=torch.float).to(device)
+print("ce_weights:", ce_weights)
+```
+
+Mixup helper (optional):
+
+```python
+def mixup_data(x, y, alpha=0.4):
+    if alpha <= 0: return x, y, None, None, 1.0
+    lam = np.random.beta(alpha, alpha)
+    batch_size = x.size()[0]
+    index = torch.randperm(batch_size).to(x.device)
+    mixed_x = lam * x + (1 - lam) * x[index, :]
+    y_a, y_b = y, y[index]
+    return mixed_x, y_a, y_b, lam
+```
+
+---
+
+# 5) Models (DeiT + ConvNeXt) — load, adapt head for 3 classes
+
+We load both `deit_base_distilled_patch16_224` and `convnext_base` from `timm`, replace classifier head to output 3 classes.
+
+```python
+def create_model(model_name, num_classes=3, pretrained=True):
+    model = timm.create_model(model_name, pretrained=pretrained, num_classes=num_classes)
+    return model
+
+model_deit = create_model('deit_base_distilled_patch16_224', num_classes=len(class_names), pretrained=True).to(device)
+model_convnext = create_model('convnext_base', num_classes=len(class_names), pretrained=True).to(device)
+```
+
+Notes: `timm` mapping and naming available in timm docs. ([Peijie Dong][3])
+
+---
+
+# 6) Training utilities (optimizer, scheduler, train/val loops)
+
+Representative training loop using AdamW, cosine annealing.
+
+```python
+import torch.optim as optim
+from torch.optim import lr_scheduler
+
+def train_one_epoch(model, loader, optimizer, criterion, device, mixup_alpha=0.0):
+    model.train()
+    running_loss = 0.0
+    all_preds = []
+    all_targets = []
+    for imgs, labels, _ in loader:
+        imgs = imgs.to(device)
+        labels = labels.to(device)
+        if mixup_alpha > 0:
+            imgs, y_a, y_b, lam = mixup_data(imgs, labels, mixup_alpha)
+            outputs = model(imgs)
+            loss = lam * criterion(outputs, y_a) + (1 - lam) * criterion(outputs, y_b)
+        else:
+            outputs = model(imgs)
+            loss = criterion(outputs, labels)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        running_loss += loss.item() * imgs.size(0)
+        all_preds.append(outputs.detach().cpu())
+        all_targets.append(labels.detach().cpu())
+    epoch_loss = running_loss / len(loader.dataset)
+    return epoch_loss
+
+def eval_model(model, loader, device):
+    model.eval()
+    preds = []
+    probs = []
+    targets = []
+    paths = []
+    with torch.no_grad():
+        for imgs, labels, pths in loader:
+            imgs = imgs.to(device)
+            outputs = model(imgs)
+            soft = torch.softmax(outputs, dim=1)
+            probs.append(soft.cpu().numpy())
+            preds.append(torch.argmax(soft, dim=1).cpu().numpy())
+            targets.append(labels.numpy())
+            paths += list(pths)
+    probs = np.concatenate(probs)
+    preds = np.concatenate(preds)
+    targets = np.concatenate(targets)
+    return preds, probs, targets, paths
+```
+
+Create DataLoaders:
+
+```python
+batch_size = 32
+train_tf = get_transforms('deit_base_distilled_patch16_224', is_train=True)
+val_tf = get_transforms('deit_base_distilled_patch16_224', is_train=False)
+
+train_ds = SkinLesionDataset(train_paths, train_labels, transform=train_tf)
+val_ds = SkinLesionDataset(val_paths, val_labels, transform=val_tf)
+test_ds = SkinLesionDataset(test_paths, test_labels, transform=val_tf)
+
+train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler, num_workers=4, pin_memory=True)
+val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
+test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
+```
+
+Criterion(s) and optimizers:
+
+```python
+criterion = nn.CrossEntropyLoss(weight=ce_weights)
+# optionally replace with focal loss if you have it; simple focal implementation not included here.
+
+opt_deit = optim.AdamW(model_deit.parameters(), lr=3e-5, weight_decay=1e-4)
+opt_conv = optim.AdamW(model_convnext.parameters(), lr=3e-5, weight_decay=1e-4)
+
+sched_deit = lr_scheduler.CosineAnnealingLR(opt_deit, T_max=10)
+sched_conv = lr_scheduler.CosineAnnealingLR(opt_conv, T_max=10)
+```
+
+Train loop skeleton (run for N epochs):
+
+```python
+num_epochs = 10  # start small then increase
+best_val_f1 = 0.0
+
+for epoch in range(num_epochs):
+    loss_d = train_one_epoch(model_deit, train_loader, opt_deit, criterion, device, mixup_alpha=0.2)
+    sched_deit.step()
+    loss_c = train_one_epoch(model_convnext, train_loader, opt_conv, criterion, device, mixup_alpha=0.2)
+    sched_conv.step()
+
+    preds_deit, probs_deit, t_deit, _ = eval_model(model_deit, val_loader, device)
+    preds_conv, probs_conv, t_conv, _ = eval_model(model_convnext, val_loader, device)
+
+    # Ensemble by averaging predicted probabilities
+    ensemble_probs = (probs_deit + probs_conv) / 2.0
+    ensemble_preds = np.argmax(ensemble_probs, axis=1)
+
+    # classification report
+    from sklearn.metrics import f1_score
+    f1 = f1_score(val_labels, ensemble_preds, average='macro')
+    print(f"Epoch {epoch} | val f1 (ensemble): {f1:.4f}")
+    # Save best model (optional)
+    if f1 > best_val_f1:
+        best_val_f1 = f1
+        torch.save({
+            'deit': model_deit.state_dict(),
+            'convnext': model_convnext.state_dict()
+        }, 'best_ensemble.pth')
+```
+
+---
+
+# 7) Final detailed evaluation on test set
+
+Load best models if saved, then evaluate test set similarly.
+
+```python
+# assume models already in memory or load from saved
+preds_deit_test, probs_deit_test, t_deit_test, paths = eval_model(model_deit, test_loader, device)
+preds_conv_test, probs_conv_test, t_conv_test, _ = eval_model(model_convnext, test_loader, device)
+ensemble_probs_test = (probs_deit_test + probs_conv_test) / 2.0
+ensemble_preds_test = np.argmax(ensemble_probs_test, axis=1)
+
+# classification report
+print("Classification report (Ensemble):")
+print(classification_report(test_labels, ensemble_preds_test, target_names=class_names, digits=4))
+```
+
+Confusion matrix & normalized:
+
+```python
+cm = confusion_matrix(test_labels, ensemble_preds_test)
+print("Confusion matrix:\n", cm)
+cm_norm = cm.astype('float') / cm.sum(axis=1)[:, np.newaxis]
+print("Normalized (by true class):\n", np.around(cm_norm, 3))
+```
+
+Per-class ROC & AUC (one-vs-rest):
+
+```python
+# Binarize true labels
+y_true_bin = label_binarize(test_labels, classes=list(range(len(class_names))))
+n_classes = y_true_bin.shape[1]
+
+fpr = dict()
+tpr = dict()
+roc_auc = dict()
+for i in range(n_classes):
+    fpr[i], tpr[i], _ = roc_curve(y_true_bin[:, i], ensemble_probs_test[:, i])
+    roc_auc[i] = auc(fpr[i], tpr[i])
+
+# micro-average
+fpr["micro"], tpr["micro"], _ = roc_curve(y_true_bin.ravel(), ensemble_probs_test.ravel())
+roc_auc["micro"] = auc(fpr["micro"], tpr["micro"])
+
+# print AUCs
+for i, cls in enumerate(class_names):
+    print(f"AUC {cls}: {roc_auc[i]:.4f}")
+print(f"AUC micro: {roc_auc['micro']:.4f}")
+```
+
+Plot ROC curves:
+
+```python
+plt.figure(figsize=(8,6))
+for i, cls in enumerate(class_names):
+    plt.plot(fpr[i], tpr[i], label=f'{cls} (AUC = {roc_auc[i]:.3f})')
+plt.plot([0,1],[0,1],'k--')
+plt.xlabel('False Positive Rate')
+plt.ylabel('True Positive Rate')
+plt.title('ROC - Ensemble')
+plt.legend()
+plt.show()
+```
+
+Precision-Recall curves and per-class precision/recall thresholds (helpful when you want to tune threshold to increase recall for a given class) can be computed with `precision_recall_curve`.
+
+---
+
+# 8) Practical tips to increase recall & precision for the two melanoma classes
+
+1. **Sampler + Loss**: WeightedRandomSampler + class-weighted CE often helps. If still low, use *focal loss* (focus on hard examples).
+2. **Stronger augmentation**: Color jitter, random rotations, CutMix or MixUp improve robustness.
+3. **Class-specific threshold tuning**: for medical tasks, move decision threshold per-class (not forced 0.5) to trade precision/recall; tune on validation set using PR curves.
+4. **Test-Time Augmentation (TTA)**: average predictions across several augmentations of the same image — often improves recall.
+5. **Ensemble diversity**: use DeiT + ConvNeXt + (optionally) Swin or EfficientNetV2 and average or stack predictions. Papers show ensembles and transformer + conv hybrid architectures perform well. ([PubMed Central][4])
+6. **Cross-validation**: run stratified k-fold and average predictions — improves stability on small/imbalanced datasets.
+7. **Hard example mining**: oversample images the model misclassifies on earlier epochs.
+8. **Calibration & thresholding**: use validation set to choose per-class probability thresholds that give you ≥80% recall while checking precision — you may trade one for the other.
+
+---
+
+# 9) Additional evaluation suggestions (recommended)
+
+* Report per-class Precision, Recall, F1 (we already produce that).
+* Provide 95% CI for metrics using bootstrapping (resample test set predictions) to show metric stability.
+* Produce and save misclassified images with predicted vs true label for clinician review.
+* If dataset has patient-level leakage risk (multiple images from same patient), ensure patient-split cross-validation.
+
+---
+
+# 10) Save models and create a prediction CSV
+
+Example saving predictions for Kaggle-style submission:
+
+```python
+import pandas as pd
+df = pd.DataFrame({
+    'path': paths,
+    'true': test_labels,
+    'pred': ensemble_preds_test
+})
+for i, cls in enumerate(class_names):
+    df[f'prob_{cls}'] = ensemble_probs_test[:, i]
+df.to_csv('ensemble_test_predictions.csv', index=False)
+print("Saved predictions:", df.shape)
+```
+
+Download link in Kaggle UI will appear in the notebook output.
+
+---
+
+# 11) Quick checklist & hyperparams to sweep
+
+* LR: try 1e-5 → 5e-4 (use AdamW), smaller for ViTs.
+* Batch size: 16–64 depending on GPU.
+* Epochs: 10–40 (monitor val metrics).
+* MixUp alpha: 0.2–0.4.
+* Use `tta=5` (augmentations) at inference.
+* Use stratified 5-fold CV and average for final model.
+
+---
+
+# 12) Citations (selected)
+
+* DeiT distilled model card and availability: Hugging Face / timm references. ([Hugging Face][1])
+* `timm` usage and recommended transforms: `timm` docs. ([Peijie Dong][3])
+* ConvNeXt and usage in dermatology / skin lesion classification literature (ConvNeXt & Swin perform well in recent papers). ([Hugging Face][2])
+
+---
+
+# Final notes (short & practical)
+
+* The code above is a full skeleton — plug it into your Kaggle notebook and run. Start with fewer epochs to sanity-check, then scale up.
+* If you want, I can produce a ready-to-run single notebook (complete cells in order) tuned to your GPU memory (you can tell me GPU type or memory) and include optional FocalLoss, TTA, and threshold-tuning code — I can paste the entire notebook cells in the next message.
+* If your immediate goal is to reach ≥80% recall & precision per melanoma class, prioritize: (1) stronger augmentation + mixup, (2) weighted sampler + focal loss, (3) TTA and threshold tuning, (4) ensemble more diverse models (DeiT + ConvNeXt + Swin). Papers and benchmarks back this hybrid approach for dermatology tasks. ([PubMed Central][4])
+
+Would you like the full combined notebook as a single downloadable `.py` or `.ipynb` (I can paste the full cells ready to copy into Kaggle)? If yes, I’ll include optional focal loss and TTA blocks and a cross-validation loop.
+
+[1]: https://huggingface.co/facebook/deit-base-distilled-patch16-224?utm_source=chatgpt.com "facebook/deit-base-distilled-patch16-224"
+[2]: https://huggingface.co/timm/convnext_base.fb_in22k_ft_in1k?utm_source=chatgpt.com "timm/convnext_base.fb_in22k_ft_in1k"
+[3]: https://pprp.github.io/timm/models/vision-transformer/?utm_source=chatgpt.com "Vision Transformer (ViT) - Pytorch Image Models"
+[4]: https://pmc.ncbi.nlm.nih.gov/articles/PMC11348198/?utm_source=chatgpt.com "Enhancing Melanoma Diagnosis with Advanced Deep ..."

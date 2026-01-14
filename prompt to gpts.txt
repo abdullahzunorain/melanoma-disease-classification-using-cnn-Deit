@@ -1,0 +1,49 @@
+i am working on a computer vision project (medical imaging, skin cancer vs non)
+I need to train a Data Efficient Image Transformer (DeiT) model for melanoma classification.
+(use the pretrained DeiT distilled model(deit_base_distilled_patch16_224) from ImageNet)
+
+The classes I want to classify are melanoma in situ, melanoma invasive, and nevus.
+
+############################################################### The training pipeline is flexible—no strict requirements.
+ 
+My current target is to increase the recall & Precision for the in situ and invasive classes (hitting above 80% for each should be) because the dataset is imbalanced.
+
+also do evaluation of the model et the end in detail.... classification summary... f1 score, precision, recall, ROC, AUC, confusion matric etc
+
+note: i m working in Kaggle notebook, having GPU available, and i have only images in dataset no csv or any meta data;
+/kaggle/input/melanoma-balanced-resized-verion-04/melanoma_balanced_resized_verion 04/nevus
+/kaggle/input/melanoma-balanced-resized-verion-04/melanoma_balanced_resized_verion 04/melanoma_invasive
+/kaggle/input/melanoma-balanced-resized-verion-04/melanoma_balanced_resized_verion 04/melanoma_in_situ
+/kaggle/input/melanoma-balanced-resized-verion-04/melanoma_balanced_resized_verion 04
+
+
+
+
+- must split the data into train/validation/test 
+and evaluate the model on test set
+
+Model Evaluation:
+	1. Learning Curve
+	2. Confusion Matrix
+	3. Test Accuracy
+	4. Precision-Recall Curve
+	5. ROC Curve
+	6. Classification Report
+	7. Accuracy & Loss Curve
+	8. AUC Curve
+	9. Precision Recall Vs. Threshold
+	10. Interpretability (SHAP)
+	11. Grad-Cam
+	
+	
+	
+	
+	
+	
+yes , but include strong data augmentation... 
+class imbalanced func to get better recall and f1 score for inavise and in situ classes fine tuning model.. 
+gradual unfreezing deep layers weighted sampler and focal loss if both can be used and worthfull in term of better recall nd f1 score for invasive nd in situ class in one code must used... 
+validation strategy CV : stratified k folds(5)... 
+use distilled base model DeiT... 
+loss functing tuning... 
+threshold tuning
