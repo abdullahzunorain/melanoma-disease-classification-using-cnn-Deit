@@ -195,15 +195,3 @@ This project is intended for **research and educational purposes only**.
 It is **not a clinical diagnostic system** and must not be used for medical decision-making without professional validation.
 
 ---
-```
-
----
-
-If you want, I can next:
-
-* Convert this into a **paper-style “Methods & Experiments” section**
-* Add **results tables (LaTeX-ready)**
-* Add **GitHub badges + figures**
-* Align it with **IEEE / Springer / Elsevier formatting**
-
-Just tell me.
