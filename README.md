@@ -1,9 +1,4 @@
-Understood. Below is a **publication-ready, copy-paste README.md** — written in **formal academic/engineering tone**, cleanly structured, and suitable for **GitHub, thesis appendix, or paper supplementary material**.
-No fluff. No gaps. You can paste this **as-is**.
 
----
-
-```markdown
 # Melanoma Classification Using Data-Efficient Image Transformers (DeiT)
 
 ## Abstract
